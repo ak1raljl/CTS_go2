@@ -1,0 +1,876 @@
+from itertools import product
+from legged_gym import LEGGED_GYM_ROOT_DIR, envs
+import time
+from warnings import WarningMessage
+import numpy as np
+import os
+
+from isaacgym.torch_utils import *
+from isaacgym import gymtorch, gymapi, gymutil
+
+import torch
+from torch import Tensor
+from typing import Tuple, Dict
+
+from legged_gym import LEGGED_GYM_ROOT_DIR
+from legged_gym.envs.base.base_task import BaseTask
+from legged_gym.utils.math import wrap_to_pi, quat_apply_yaw
+from legged_gym.utils.isaacgym_utils import get_euler_xyz as get_euler_xyz_in_tensor
+from legged_gym.utils.isaacgym_utils import sample_disjoint_intervals, sample_single_interval
+from legged_gym.utils.helpers import class_to_dict
+from .go2_cts_config import Go2CTSCfg
+from legged_gym.utils.terrain import Terrain
+
+class Go2CTS(BaseTask):
+    cfg: Go2CTSCfg
+    def __init__(self, cfg, sim_params, physics_engine, sim_device, headless):
+        self.cfg = cfg
+        self.sim_params = sim_params
+        self.height_samples = None
+        self.debug_viz = None
+        self.init_done = False
+        self._parse_cfg(self.cfg)
+        super().__init__(cfg, sim_params, physics_engine, sim_device, headless)
+
+        if not self.headless:
+            self.set_camera(self.cfg.viewer.pos, self.cfg.viewer.lookat)
+        self._init_buffers()
+        self._prepare_reward_function()
+        self.init_done = True
+
+        self.reward_curriculum_scales = {}
+        self.reward_curriculum_configs = []
+        if hasattr(self.cfg.rewards, "curriculum_rewards") and self.cfg.rewards.curriculum_rewards is not None:
+            self.reward_curriculum_configs = self.cfg.rewards.curriculum_rewards
+            for config in self.reward_curriculum_configs:
+                self.reward_curriculum_scales[config['reward_name']] = config['start_value']
+        self.num_steps_per_env = 24  # PPO default num_steps_per_env
+
+    def step(self, actions):
+        """ Apply actions, simulate, call self.post_physics_step()
+
+        Args:
+            actions (torch.Tensor): Tensor of shape (num_envs, num_actions_per_env)
+        """
+        clip_actions = self.cfg.normalization.clip_actions
+        self.actions = torch.clip(actions, -clip_actions, clip_actions).to(self.device)
+        # step physics and render each frame
+        self.render()
+        for i in range(self.cfg.control.decimation):
+            input_actions = self.actions
+            self.torques = self._compute_torques(input_actions).view(self.torques.shape)
+            if self.cfg.domain_rand.randomize_motor_strength:
+                self.torques *= self.motor_strengths
+            self.gym.set_dof_actuation_force_tensor(self.sim, gymtorch.unwrap_tensor(self.torques))
+            self.gym.simulate(self.sim)
+            if self.device == 'cpu':
+                self.gym.fetch_results(self.sim, True)
+            self.gym.refresh_dof_state_tensor(self.sim)
+        self.post_physics_step()
+
+        # return clipped obs, clipped states (None), rewards, dones and infos
+        clip_obs = self.cfg.normalization.clip_observations
+        self.obs_buf = torch.clip(self.obs_buf, -clip_obs, clip_obs)
+        if self.privileged_obs_buf is not None:
+            self.privileged_obs_buf = torch.clip(self.privileged_obs_buf, -clip_obs, clip_obs)
+        return self.obs_buf, self.privileged_obs_buf, self.rew_buf, self.reset_buf, self.extras
+    
+    def post_physics_step(self):
+        """ check terminations, compute observations and rewards
+            calls self._post_physics_step_callback() for common computations 
+            calls self._draw_debug_vis() if needed
+        """
+        self.gym.refresh_actor_root_state_tensor(self.sim)
+        self.gym.refresh_net_contact_force_tensor(self.sim)
+        self.gym.refresh_rigid_body_state_tensor(self.sim)
+
+        self.episode_length_buf += 1
+        self.common_step_counter += 1
+        self.commands_resampling_step -= 1
+
+        self.update_reward_curriculum()
+        # prepare quantities
+        self.base_pos[:] = self.root_states[:, 0:3]
+        self.base_quat[:] = self.root_states[:, 3:7]
+        self.rpy[:] = get_euler_xyz_in_tensor(self.base_quat[:])
+        self.base_lin_vel[:] = quat_rotate_inverse(self.base_quat, self.root_states[:, 7:10])
+        self.base_ang_vel[:] = quat_rotate_inverse(self.base_quat, self.root_states[:, 10:13])
+        self.projected_gravity[:] = quat_rotate_inverse(self.base_quat, self.gravity_vec)
+        self.max_move_distance = self.max_move_distance.maximum(torch.norm(self.root_states[:, :2] - self.env_origins[:, :2], dim=1))
+                                                                           
+        self._post_physics_step_callback()
+        # compute observations, rewards, resets, ...
+        self.check_termination()
+        self.compute_reward()
+        env_ids = self.reset_buf.nonzero(as_tuple=False).flatten()
+        self.reset_idx(env_ids)
+
+        if self.cfg.domain_rand.push_robots:
+            self._push_robots()
+
+        self.compute_observations() # in some cases a simulation step might be required to refresh some obs (for example body positions)
+
+        self.last_actions[:] = self.actions[:]
+        self.last_dof_vel[:] = self.dof_vel[:]
+        self.last_root_vel[:] = self.root_states[:, 7:13]
+
+    def update_reward_curriculum(self, force_update: bool = False):
+        # update reward curriculum
+        if self.reward_curriculum_configs:
+            if self.common_step_counter % self.num_steps_per_env == 0 or force_update:
+                
+                for config in self.reward_curriculum_configs:
+                    current_scale = self.get_current_scale(config)
+                    reward_name = config['reward_name']
+                    self.reward_curriculum_scales[reward_name] = current_scale
+    
+    def get_current_scale(self, config):
+        """ config: Dict
+            {'start_iter': 0, 'end_iter': 1500, 'start_value': 1.0, 'end_value': 0.0}
+        """
+        current_iter = self.common_step_counter // self.num_steps_per_env
+        cfg_start_iter = config['start_iter']
+        cfg_end_iter = config['end_iter']
+        cfg_start_val = config['start_value']
+        cfg_end_val = config['end_value']
+
+        percentage = (current_iter - cfg_start_iter) / (cfg_end_iter - cfg_start_iter)
+        percentage = max(min(percentage, 1.0), 0.0)
+
+        current_scale = (1.0 - percentage) * cfg_start_val + percentage * cfg_end_val
+        return current_scale
+    
+    def check_termination(self):
+        self.reset_buf = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self.time_out_buf = self.episode_length_buf > self.max_episode_length # no terminal reward for time-outs
+        self.reset_buf |= self.time_out_buf
+
+    def reset_idx(self, env_ids):
+        """ Reset some environments.
+            Calls self._reset_dofs(env_ids), self._reset_root_states(env_ids), and self._resample_commands(env_ids)
+            [Optional] calls self._update_terrain_curriculum(env_ids), self.update_command_curriculum(env_ids) and
+            Logs episode info
+            Resets some buffers
+
+        Args:
+            env_ids (list[int]): List of environment ids which must be reset
+        """
+        if len(env_ids) == 0:
+            return
+        
+        ### Domain randomizations ###
+        # randomization of the motor strength
+        if self.cfg.domain_rand.randomize_motor_strength:
+            rng = self.cfg.domain_rand.motor_strength_range
+            self.motor_strengths[env_ids] = torch_rand_float(
+                rng[0], rng[1], (len(env_ids), self.num_actions), device=self.device
+            )
+        # randomization of the motor zero calibration for real machine
+        if self.cfg.domain_rand.randomize_motor_zero_offset:
+            self.motor_zero_offsets[env_ids] = torch_rand_float(self.cfg.domain_rand.motor_zero_offset_range[0], self.cfg.domain_rand.motor_zero_offset_range[1], (len(env_ids), self.num_actions), device=self.device)
+        # randomization of the motor pd gains
+        if self.cfg.domain_rand.randomize_pd_gains:
+            self.p_gains_multiplier[env_ids] = torch_rand_float(self.cfg.domain_rand.stiffness_multiplier_range[0], self.cfg.domain_rand.stiffness_multiplier_range[1], (len(env_ids), self.num_actions), device=self.device)
+            self.d_gains_multiplier[env_ids] =  torch_rand_float(self.cfg.domain_rand.damping_multiplier_range[0], self.cfg.domain_rand.damping_multiplier_range[1], (len(env_ids), self.num_actions), device=self.device)
+        # update terrain curriculum before reset root states
+        if self.cfg.terrain.curriculum:
+            self._update_terrain_curriculum(env_ids)
+        # reset root states
+        self._reset_dofs(env_ids)
+        self._reset_root_states(env_ids)
+
+        # reset buffers
+        self.actions[env_ids] = 0.
+        self.last_actions[env_ids] = 0.
+        self.last_dof_vel[env_ids] = 0.
+        self.feet_air_time[env_ids] = 0.
+        self.episode_length_buf[env_ids] = 0
+        self.reset_buf[env_ids] = 1
+        self.commands_resampling_step[env_ids] = self.cfg.commands.resampling_time / self.dt
+        self.commands_xy_accumulation[env_ids] = 0.0
+        if self.cfg.commands.curriculum:
+            self.update_command_curriculum(env_ids)
+        self._resample_commands(env_ids)
+        # fill extras
+        self.extras["episode"] = {}
+        if self.cfg.terrain.mesh_type in ["heightfield", "trimesh"]:
+            self.extras["episode"]['terrain_level_all'] = torch.mean(self.terrain_levels.float())
+            for name, cols in self.terrain.name2cols.items():
+                if isinstance(cols, set):
+                    cols = self.terrain.name2cols[name] = torch.tensor(list(cols), device=self.device)
+                self.extras["episode"]['terrain_level_' + name] = torch.mean(self.terrain_levels[torch.isin(self.terrain_types, cols)].float())
+        else:
+            self.extras["episode"]['terrain_level_all'] = 0.0
+        for key in self.episode_sums.keys():
+            self.extras["episode"]['rew_' + key] = torch.mean(self.episode_sums[key][env_ids]) / self.max_episode_length_s
+            self.episode_sums[key][env_ids] = 0.
+        if self.cfg.commands.curriculum:
+            self.extras["episode"]["max_command_x"] = self.command_ranges["lin_vel_x"][1]
+        # send timeout info to the algorithm
+        if self.cfg.env.send_timeouts:
+            self.extras["time_outs"] = self.time_out_buf
+
+    def compute_reward(self):
+        """ Compute rewards
+            Calls each reward function which had a non-zero scale (processed in self._prepare_reward_function())
+            adds each terms to the episode sums and to the total reward
+        """
+        self.rew_buf[:] = 0.
+        for i in range(len(self.reward_functions)):
+            name = self.reward_names[i]
+            raw_rew = self.reward_functions[i]()
+            rew = raw_rew * self.reward_scales.get(name, 0.0)
+            if name in self.reward_curriculum_scales:
+                rew *= self.reward_curriculum_scales[name]
+            self.rew_buf += rew
+            self.episode_sums[name] += rew
+        if self.cfg.rewards.only_positive_rewards:
+            self.rew_buf[:] = torch.clip(self.rew_buf[:], min=0.)
+        # add termination reward after clipping
+        if "termination" in self.reward_scales:
+            rew = self._reward_termination() * self.reward_scales["termination"]
+            self.rew_buf += rew
+            self.episode_sums["termination"] += rew
+        
+    def compute_observations(self):
+        self.obs_buf = torch.cat((
+            self.base_ang_vel  * self.obs_scales.ang_vel,
+            self.projected_gravity,
+            self.commands[:, :3] * self.commands_scale,
+            (self.dof_pos - self.default_dof_pos) * self.obs_scales.dof_pos,
+            self.dof_vel * self.obs_scales.dof_vel,
+            self.actions,
+        ), dim=-1)
+
+        heights = torch.clip(self.root_states[:, 2].unsqueeze(1) - 0.5 - self.measured_heights, -1, 1.0) * self.obs_scales.height_measurements
+
+        self.privileged_obs_buf = torch.cat((
+            self.base_lin_vel * self.obs_scales.lin_vel,
+            self.base_ang_vel  * self.obs_scales.ang_vel,
+            self.projected_gravity,
+            self.commands[:, :3] * self.commands_scale,
+            (self.dof_pos - self.default_dof_pos) * self.obs_scales.dof_pos,
+            self.dof_vel * self.obs_scales.dof_vel,
+            self.actions,
+            torch.norm(self.contact_forces[:, self.feet_indices, :], dim=-1) * 1e-3,  # foot contact forces (4,)
+            self.torques / self.torque_limits,  # motor torques (12,)
+            (self.last_dof_vel - self.dof_vel) / self.dt * 1e-4,  # motor accelerations (12,)
+            heights, # height measurements (187,)
+        ), dim=-1)
+
+        if self.add_noise:
+            self.obs_buf += (2 * torch.rand_like(self.obs_buf) - 1) * self.noise_scale_vec
+    
+    def create_sim(self):
+        self.up_axis_idx = 2 # 2 for z, 1 for y -> adapt gravity accordingly
+        self.sim = self.gym.create_sim(self.sim_device_id, self.graphics_device_id, self.physics_engine, self.sim_params)
+        mesh_type = self.cfg.terrain.mesh_type
+        if mesh_type in ['heightfield', 'trimesh']:
+            self.terrain = Terrain(self.cfg.terrain, self.num_envs)
+        if mesh_type=='plane':
+            self._create_ground_plane()
+        elif mesh_type=='heightfield':
+            self._create_heightfield()
+        elif mesh_type=='trimesh':
+            self._create_trimesh()
+        elif mesh_type is not None:
+            raise ValueError("Terrain mesh type not recognised. Allowed types are [None, plane, heightfield, trimesh]")
+
+        self._create_envs()
+
+    def set_camera(self, position, lookat):
+        """ Set camera position and direction
+        """
+        cam_pos = gymapi.Vec3(position[0], position[1], position[2])
+        cam_target = gymapi.Vec3(lookat[0], lookat[1], lookat[2])
+        self.gym.viewer_camera_look_at(self.viewer, None, cam_pos, cam_target)
+    
+    #------------- Callbacks --------------
+    def _process_rigid_shape_props(self, props, env_id):
+        """ Callback allowing to store/change/randomize the rigid shape properties of each environment.
+            Called During environment creation.
+            Base behavior: randomizes the friction of each environment
+
+        Args:
+            props (List[gymapi.RigidShapeProperties]): Properties of each shape of the asset
+            env_id (int): Environment id
+
+        Returns:
+            [List[gymapi.RigidShapeProperties]]: Modified rigid shape properties
+        """
+        if self.cfg.domain_rand.randomize_friction:
+            if env_id==0:
+                # prepare friction randomization
+                friction_range = self.cfg.domain_rand.friction_range
+                num_buckets = 64
+                bucket_ids = torch.randint(0, num_buckets, (self.num_envs, 1))
+                friction_buckets = torch_rand_float(friction_range[0], friction_range[1], (num_buckets,1), device='cpu')
+                self.friction_coeffs = friction_buckets[bucket_ids]
+            
+            for s in range(len(props)):
+                props[s].friction = self.friction_coeffs[env_id]
+            
+        if self.cfg.domain_rand.randomize_restitution:
+            rand_restitution = np.random.uniform(self.cfg.domain_rand.restitution_range[0], self.cfg.domain_rand.restitution_range[1])
+            for s in range(len(props)):
+                props[s].restitution = rand_restitution
+        return props
+    
+    def _process_dof_props(self, props, env_id):
+        """ Callback allowing to store/change/randomize the DOF properties of each environment.
+            Called During environment creation.
+            Base behavior: stores position, velocity and torques limits defined in the URDF
+
+        Args:
+            props (numpy.array): Properties of each DOF of the asset
+            env_id (int): Environment id
+
+        Returns:
+            [numpy.array]: Modified DOF properties
+        """
+        if env_id==0:
+            self.dof_pos_limits = torch.zeros(self.num_dof, 2, dtype=torch.float, device=self.device, requires_grad=False)
+            self.dof_vel_limits = torch.zeros(self.num_dof, dtype=torch.float, device=self.device, requires_grad=False)
+            self.torque_limits = torch.zeros(self.num_dof, dtype=torch.float, device=self.device, requires_grad=False)
+            for i in range(len(props)):
+                self.dof_pos_limits[i, 0] = props["lower"][i].item()
+                self.dof_pos_limits[i, 1] = props["upper"][i].item()
+                self.dof_vel_limits[i] = props["velocity"][i].item()
+                self.torque_limits[i] = props["effort"][i].item()
+                # soft limits
+                m = (self.dof_pos_limits[i, 0] + self.dof_pos_limits[i, 1]) / 2
+                r = self.dof_pos_limits[i, 1] - self.dof_pos_limits[i, 0]
+                self.dof_pos_limits[i, 0] = m - 0.5 * r * self.cfg.rewards.soft_dof_pos_limit
+                self.dof_pos_limits[i, 1] = m + 0.5 * r * self.cfg.rewards.soft_dof_pos_limit
+        
+        return props
+    
+    def _process_rigid_body_props(self, props, env_id):
+        # randomize base mass
+        if self.cfg.domain_rand.randomize_base_mass:
+            rng = self.cfg.domain_rand.added_mass_range
+            props[0].mass += np.random.uniform(rng[0], rng[1])
+        # randomize link masses
+        if self.cfg.domain_rand.randomize_link_mass:
+            self.multiplied_link_masses_ratio = torch_rand_float(
+                self.cfg.domain_rand.multiplied_link_mass_range[0], 
+                self.cfg.domain_rand.multiplied_link_mass_range[1], 
+                (1, self.num_bodies-1), device=self.device
+            )
+            for i in range(1, len(props)):
+                props[i].mass *= self.multiplied_link_masses_ratio[0,i-1]
+
+        # randomize base com
+        if self.cfg.domain_rand.randomize_base_com:
+            self.added_base_com = torch_rand_float(self.cfg.domain_rand.added_base_com_range[0], self.cfg.domain_rand.added_base_com_range[1], (1, 3), device=self.device)
+            props[0].com += gymapi.Vec3(self.added_base_com[0, 0], self.added_base_com[0, 1], self.added_base_com[0, 2])
+        return props
+    
+    def _post_physics_step_callback(self):
+        """ Callback called before computing terminations, rewards, and observations
+            Default behaviour: Compute ang vel command based on target and heading, compute measured terrain heights and randomly push robots
+        """
+        resampling_env_ids = ((self.commands_resampling_step <= 0.0) * (self.episode_length_buf < self.max_episode_length - 1)).nonzero(as_tuple=False).flatten()
+        self._resample_commands(resampling_env_ids)
+        if self.cfg.commands.heading_command:
+            mask = (self.stop_heading == 0.0)
+            forward = quat_apply(self.base_quat[mask], self.forward_vec[mask])
+            heading = torch.atan2(forward[:, 1], forward[:, 0])
+            self.commands[mask, 2] = torch.clip(
+                0.5*wrap_to_pi(self.commands[mask, 3] - heading),
+                self.env_command_ranges["ang_vel_yaw"][:, 0],
+                self.env_command_ranges["ang_vel_yaw"][:, 1]
+            )
+        if self.cfg.terrain.measure_heights:
+            self.measured_heights = self._get_heights()
+
+    def _resample_commands(self, env_ids):
+        """ Randommly select commands of some environments
+
+        Args:
+            env_ids (List[int]): Environments ids for which new commands are needed
+        """
+        if len(env_ids) == 0:
+            return
+        self.stop_heading[env_ids] = False
+        # update command curriculum with train steps
+        if len(self.cfg.commands.command_range_curriculum):
+            current_iter = self.common_step_counter // self.num_steps_per_env
+            for i in range(len(self.cfg.commands.command_range_curriculum)-1, -1, -1):  # iterate backwards to be able to pop entries
+                cfg = self.cfg.commands.command_range_curriculum[i]
+                if current_iter >= cfg["iter"]:
+                    self.command_ranges["lin_vel_x"] = cfg["lin_vel_x"]
+                    self.command_ranges["lin_vel_y"] = cfg["lin_vel_y"]
+                    self.command_ranges["ang_vel_yaw"] = cfg["ang_vel_yaw"]
+                    self.command_ranges["heading"] = cfg["heading"]
+                    self.max_lin_vel = max(abs(self.command_ranges["lin_vel_x"][0]), abs(self.command_ranges["lin_vel_x"][1]),
+                                           abs(self.command_ranges["lin_vel_y"][0]), abs(self.command_ranges["lin_vel_y"][1]))
+                    self.cfg.commands.command_range_curriculum.pop(i)
+                    self._update_env_command_ranges()
+                    print(f"Command range updated at iter {current_iter}: {self.command_ranges}")
+        remaining_dist = torch.clip(0.625 * self.cfg.terrain.terrain_length - torch.norm(self.commands_xy_accumulation[env_ids], dim=1) * self.cfg.commands.resampling_time, 0.0)
+        self.commands_resampling_step[env_ids] = self.cfg.commands.resampling_time / self.dt
+        if self.cfg.commands.dynamic_resample_commands:
+            # arrive at boundary 0.625 times the width of the remaining distance
+            if ((self.max_episode_length - self.episode_length_buf[env_ids]) == 0).any():
+                raise ValueError("Some envs have zero remaining episode length during command resampling")
+            vel_low_bound = torch.clip(remaining_dist / ((self.max_episode_length - self.episode_length_buf[env_ids] + 1e-9) * self.dt), 0.0)
+            self.commands[env_ids, 0] = sample_disjoint_intervals(
+                env_ids,
+                vel_low_bound,
+                self.env_command_ranges["lin_vel_x"][env_ids, 0],
+                self.env_command_ranges["lin_vel_x"][env_ids, 1],
+                self.device
+            )
+            self.commands[env_ids, 1] = sample_disjoint_intervals(
+                env_ids,
+                vel_low_bound,
+                self.env_command_ranges["lin_vel_y"][env_ids, 0],
+                self.env_command_ranges["lin_vel_y"][env_ids, 1],
+                self.device
+            )
+            if self.cfg.commands.heading_command:
+                r = torch.rand(len(env_ids), device=self.device)
+                lower = self.env_command_ranges["heading"][env_ids, 0]
+                upper = self.env_command_ranges["heading"][env_ids, 1]
+                self.commands[env_ids, 3] = (upper - lower) * r + lower
+            else:
+                r = torch.rand(len(env_ids), device=self.device)
+                lower = self.env_command_ranges["ang_vel_yaw"][env_ids, 0]
+                upper = self.env_command_ranges["ang_vel_yaw"][env_ids, 1]
+                self.commands[env_ids, 2] = (upper - lower) * r + lower
+        else:
+            self.commands[env_ids, 0] = sample_single_interval(
+                env_ids,
+                self.env_command_ranges["lin_vel_x"][env_ids, 0],
+                self.env_command_ranges["lin_vel_x"][env_ids, 1],
+                self.device
+            )
+            self.commands[env_ids, 1] = sample_single_interval(
+                env_ids,
+                self.env_command_ranges["lin_vel_y"][env_ids, 0],
+                self.env_command_ranges["lin_vel_y"][env_ids, 1],
+                self.device
+            )
+            if self.cfg.commands.heading_command:
+                self.commands[env_ids, 3] = sample_single_interval(
+                    env_ids,
+                    self.env_command_ranges["heading"][env_ids, 0],
+                    self.env_command_ranges["heading"][env_ids, 1],
+                    self.device
+                )
+            else:
+                self.commands[env_ids, 2] = sample_single_interval(
+                    env_ids,
+                    self.env_command_ranges["ang_vel_yaw"][env_ids, 0],
+                    self.env_command_ranges["ang_vel_yaw"][env_ids, 1],
+                    self.device
+                )
+            # set small commands to zero
+            self.commands[env_ids, :2] *= (torch.norm(self.commands[env_ids, :2], dim=1) > 0.2).unsqueeze(1)
+        rand_prob = torch.rand(len(env_ids), device=self.device)
+        min_prob, max_prob = 0.0, 0.0
+        # set limitation lin vel
+        if self.limit_vel_prob > 0.0:
+            max_prob += self.limit_vel_prob
+            lim_mask = (rand_prob >= min_prob) * (rand_prob < max_prob)
+            lim_env_ids = env_ids[lim_mask]
+            if len(lim_env_ids) > 0:
+                change_lim_env_ids = lim_env_ids
+                if self.cfg.commands.limit_vel_invert_when_continuous:
+                    was_limited = self.last_is_limit_vel[lim_env_ids]
+                    invert_env_ids = lim_env_ids[was_limited]
+                    self.commands[invert_env_ids, 0] *= -1.0
+                    self.commands[invert_env_ids, 1] *= -1.0
+                    self.commands[invert_env_ids, 2] *= -1.0
+                    change_lim_env_ids = lim_env_ids[~was_limited]
+                vel_idx = torch.randint(0, self.limit_vel_comb.shape[0], (len(change_lim_env_ids),), device=self.device)
+                lin_vel_x_lim = torch.where(
+                    self.limit_vel_comb[vel_idx, 0] == -1,
+                    self.env_command_ranges["lin_vel_x"][change_lim_env_ids, 0],
+                    self.env_command_ranges["lin_vel_x"][change_lim_env_ids, 1],
+                )
+                lin_vel_x_lim[self.limit_vel_comb[vel_idx, 0] == 0] = 0.0
+                lin_vel_y_lim = torch.where(
+                    self.limit_vel_comb[vel_idx, 1] == -1,
+                    self.env_command_ranges["lin_vel_y"][change_lim_env_ids, 0],
+                    self.env_command_ranges["lin_vel_y"][change_lim_env_ids, 1]
+                )
+                lin_vel_y_lim[self.limit_vel_comb[vel_idx, 1] == 0] = 0.0
+                ang_vel_z_lim = torch.where(
+                    self.limit_vel_comb[vel_idx, 2] == -1,
+                    self.env_command_ranges["ang_vel_yaw"][change_lim_env_ids, 0],
+                    self.env_command_ranges["ang_vel_yaw"][change_lim_env_ids, 1]
+                )
+                ang_vel_z_lim[self.limit_vel_comb[vel_idx, 2] == 0] = 0.0
+                self.commands[change_lim_env_ids, 0] = lin_vel_x_lim
+                self.commands[change_lim_env_ids, 1] = lin_vel_y_lim
+                self.commands[change_lim_env_ids, 2] = ang_vel_z_lim
+                if self.cfg.commands.heading_command and self.cfg.commands.stop_heading_at_limit:
+                    self.stop_heading[lim_env_ids] = True # stop heading to current heading
+                self.last_is_limit_vel[env_ids] = False
+                self.last_is_limit_vel[lim_env_ids] = True
+            else:
+                self.last_is_limit_vel[env_ids] = False
+            min_prob += self.limit_vel_prob
+        # set all commands to zero with some probability
+        if self.cfg.commands.zero_command_curriculum is not None:
+            self.zero_command_proba = self.get_current_scale(self.cfg.commands.zero_command_curriculum)
+        if self.zero_command_proba > 0.0:
+            max_prob += self.zero_command_proba
+            next_resampling_step = torch.clip(
+                self.max_episode_length - self.episode_length_buf[env_ids] - (remaining_dist / (0.8 * self.max_lin_vel * self.dt + 1e-9)),
+                min=0.0,
+                max=self.cfg.commands.resampling_time / self.dt,
+            )
+            zero_mask = (rand_prob >= min_prob) * (rand_prob < max_prob) * (next_resampling_step > 0.0)
+            zero_env_ids = env_ids[zero_mask]
+            if len(zero_env_ids) > 0:
+                self.commands[zero_env_ids, :2] = 0.0
+                self.commands_resampling_step[zero_env_ids] = next_resampling_step[zero_mask]
+                if self.cfg.commands.limit_ang_vel_at_zero_command_prob > 0.0:
+                    ang_vel_rand = torch.rand(len(zero_env_ids), device=self.device) # independent distribution
+                    add_ang_mask = ang_vel_rand < self.cfg.commands.limit_ang_vel_at_zero_command_prob
+                    add_ang_env_ids = zero_env_ids[add_ang_mask]
+                    if len(add_ang_env_ids) > 0:
+                        direction_rand = torch.rand(len(add_ang_env_ids), device=self.device)
+                        self.commands[add_ang_env_ids, 2] = torch.where(
+                            direction_rand < 0.5,
+                            self.env_command_ranges["ang_vel_yaw"][add_ang_env_ids, 0],
+                            self.env_command_ranges["ang_vel_yaw"][add_ang_env_ids, 1]
+                        )
+                        if self.cfg.commands.heading_command:
+                            self.stop_heading[add_ang_env_ids] = True
+            min_prob += self.zero_command_proba
+
+        self.commands_xy_accumulation[env_ids] += self.commands[env_ids, :2]
+
+    def _compute_torques(self, actions):
+        """ Compute torques from actions.
+            Actions can be interpreted as position or velocity targets given to a PD controller, or directly as scaled torques.
+            [NOTE]: torques must have the same dimension as the number of DOFs, even if some DOFs are not actuated.
+
+        Args:
+            actions (torch.Tensor): Actions
+
+        Returns:
+            [torch.Tensor]: Torques sent to the simulation
+        """
+        #pd controller
+        actions_scaled = actions * self.cfg.control.action_scale
+        control_type = self.cfg.control.control_type
+        p_gains = self.p_gains * self.p_gains_multiplier
+        d_gains = self.d_gains * self.d_gains_multiplier
+        if control_type=="P":
+            torques = p_gains*(actions_scaled + self.default_dof_pos - self.dof_pos + self.motor_zero_offsets) - d_gains*self.dof_vel
+        elif control_type=="V":
+            torques = p_gains*(actions_scaled - self.dof_vel) - d_gains*(self.dof_vel - self.last_dof_vel)/self.sim_params.dt
+        elif control_type=="T":
+            torques = actions_scaled
+        else:
+            raise NameError(f"Unknown controller type: {control_type}")
+        return torch.clip(torques, -self.torque_limits, self.torque_limits)
+    
+    def _reset_dofs(self, env_ids):
+        """ Resets DOF position and velocities of selected environmments
+        Positions are randomly selected within 0.5:1.5 x default positions.
+        Velocities are set to zero.
+
+        Args:
+            env_ids (List[int]): Environemnt ids
+        """
+        self.dof_pos[env_ids] = self.default_dof_pos * torch_rand_float(0.5, 1.5, (len(env_ids), self.num_dof), device=self.device)
+        self.dof_vel[env_ids] = 0.
+
+        env_ids_int32 = env_ids.to(dtype=torch.int32)
+        self.gym.set_dof_state_tensor_indexed(
+            self.sim,
+            gymtorch.unwrap_tensor(self.dof_state),
+            gymtorch.unwrap_tensor(env_ids_int32), len(env_ids_int32)
+        )
+    
+    def _reset_root_states(self, env_ids):
+        """ Resets ROOT states position and velocities of selected environmments
+            Sets base position based on the curriculum
+            Selects randomized base velocities within -0.5:0.5 [m/s, rad/s]
+        Args:
+            env_ids (List[int]): Environemnt ids
+        """
+        if self.cfg.init_state.turn_over:
+            self.turn_over_timer[env_ids] = 0.0
+        # base position
+        random_yaw = torch_rand_float(-np.pi, np.pi, (len(env_ids), 1), device=self.device).squeeze(1)
+        def get_quat(target_yaws, roll: float):
+            roll_tensor = torch.full((len(target_yaws),), roll, device=self.device)
+            pitch_tensor = torch.zeros((len(target_yaws),), device=self.device)
+            quat = quat_from_euler_xyz(roll_tensor, pitch_tensor, target_yaws)
+            return quat
+
+        base_init_state = self.base_init_state.reshape(1, -1).repeat(len(env_ids), 1)
+        base_init_state[:, 3:7] = get_quat(random_yaw, 0.0)
+        if self.custom_origins:
+            self.root_states[env_ids] = base_init_state
+            self.root_states[env_ids, :3] += self.env_origins[env_ids]
+            self.root_states[env_ids, :2] += torch_rand_float(-1., 1., (len(env_ids), 2), device=self.device) # xy position within 1m of the center
+        else:
+            self.root_states[env_ids] = base_init_state
+            self.root_states[env_ids, :3] += self.env_origins[env_ids]
+        # base velocities
+        self.root_states[env_ids, 7:13] = torch_rand_float(-0.5, 0.5, (len(env_ids), 6), device=self.device) # [7:10]: lin vel, [10:13]: ang vel
+        env_ids_int32 = env_ids.to(dtype=torch.int32)
+        self.gym.set_actor_root_state_tensor_indexed(
+            self.sim,
+            gymtorch.unwrap_tensor(self.root_states),
+            gymtorch.unwrap_tensor(env_ids_int32), len(env_ids_int32)
+        )
+
+    def _push_robots(self):
+        """ Random pushes the robots. Emulates an impulse by setting a randomized base velocity. 
+        """
+        env_ids = torch.arange(self.num_envs, device=self.device)
+        push_env_ids = env_ids[self.episode_length_buf[env_ids] % int(self.cfg.domain_rand.push_interval) == 0]
+        if len(push_env_ids) == 0:
+            return
+        max_vel = self.cfg.domain_rand.max_push_vel_xy
+        max_push_ang = self.cfg.domain_rand.max_push_ang_vel
+        self.root_states[:, 7:9] = torch_rand_float(-max_vel, max_vel, (self.num_envs, 2), device=self.device) # lin vel x/y
+        self.root_states[:, 10:13] = torch_rand_float(-max_push_ang, max_push_ang, (self.num_envs, 3), device=self.device) # ang vel x/y/z
+        
+        env_ids_int32 = push_env_ids.to(dtype=torch.int32)
+        self.gym.set_actor_root_state_tensor_indexed(
+            self.sim,
+            gymtorch.unwrap_tensor(self.root_states),
+            gymtorch.unwrap_tensor(env_ids_int32), len(env_ids_int32)
+        )
+    
+    def update_command_curriculum(self, env_ids):
+        """ Implements a curriculum of increasing commands
+
+        Args:
+            env_ids (List[int]): ids of environments being reset
+        """
+        # If the tracking reward is above 80% of the maximum, increase the range of commands
+        if torch.mean(self.episode_sums["tracking_lin_vel"][env_ids]) / self.max_episode_length > 0.8 * self.reward_scales["tracking_lin_vel"]:
+            self.command_ranges["lin_vel_x"][0] = np.clip(self.command_ranges["lin_vel_x"][0] - 0.5, -self.cfg.commands.max_curriculum, 0.)
+            self.command_ranges["lin_vel_x"][1] = np.clip(self.command_ranges["lin_vel_x"][1] + 0.5, 0., self.cfg.commands.max_curriculum)
+
+    def _get_noise_scale_vec(self, cfg):
+        """ Sets a vector used to scale the noise added to the observations.
+            [NOTE]: Must be adapted when changing the observations structure
+
+        Args:
+            cfg (Dict): Environment config file
+
+        Returns:
+            [torch.Tensor]: Vector of scales used to multiply a uniform distribution in [-1, 1]
+        """
+        noise_vec = torch.zeros_like(self.obs_buf[0])
+        self.add_noise = self.cfg.noise.add_noise
+        noise_scales = self.cfg.noise.noise_scales
+        noise_level = self.cfg.noise.noise_level
+        noise_vec[:3] = noise_scales.ang_vel * noise_level * self.obs_scales.ang_vel
+        noise_vec[3:6] = noise_scales.gravity * noise_level
+        noise_vec[6:9] = 0. # commands
+        noise_vec[9:21] = noise_scales.dof_pos * noise_level * self.obs_scales.dof_pos
+        noise_vec[21:33] = noise_scales.dof_vel * noise_level * self.obs_scales.dof_vel
+        noise_vec[33:45] = 0. # previous actions
+
+        return noise_vec
+    
+    #----------------------------------------
+    def _init_buffers(self):
+        """ Initialize torch tensors which will contain simulation states and processed quantities
+        """
+        # get gym GPU state tensors
+        actor_root_state = self.gym.acquire_actor_root_state_tensor(self.sim)
+        dof_state_tensor = self.gym.acquire_dof_state_tensor(self.sim)
+        net_contact_forces = self.gym.acquire_net_contact_force_tensor(self.sim)
+        rigid_body_state = self.gym.acquire_rigid_body_state_tensor(self.sim)
+        self.gym.refresh_dof_state_tensor(self.sim)
+        self.gym.refresh_actor_root_state_tensor(self.sim)
+        self.gym.refresh_net_contact_force_tensor(self.sim)
+        self.gym.refresh_rigid_body_state_tensor(self.sim)
+
+        # create some wrapper tensors for different slices
+        self.root_states = gymtorch.wrap_tensor(actor_root_state)
+        self.dof_state = gymtorch.wrap_tensor(dof_state_tensor)
+        self.dof_pos = self.dof_state.view(self.num_envs, self.num_dof, 2)[..., 0]
+        self.dof_vel = self.dof_state.view(self.num_envs, self.num_dof, 2)[..., 1]
+        self.base_quat = self.root_states[:, 3:7]
+        self.rpy = get_euler_xyz_in_tensor(self.base_quat)
+        self.base_pos = self.root_states[:self.num_envs, 0:3]
+        self.contact_forces = gymtorch.wrap_tensor(net_contact_forces).view(self.num_envs, -1, 3) # shape: num_envs, num_bodies, xyz axis
+        self.rigid_body_states = gymtorch.wrap_tensor(rigid_body_state)
+        if self.cfg.terrain.measure_heights:
+            self.height_points = self._init_height_points()
+            x_points = self.height_points[0, :, 0]
+            y_points = self.height_points[0, :, 1]
+            x_mask = (x_points >= -0.2) & (x_points <= 0.2)  # 0.4m length
+            y_mask = (y_points >= -0.15) & (y_points <= 0.15)  # 0.3m width
+            self.base_height_scan_mask = (x_mask & y_mask).float()
+            self.num_base_height_scan_points = self.base_height_scan_mask.sum()
+            assert self.num_base_height_scan_points > 0, "No height scan points within the specified area."
+        self.measured_heights = 0
+
+        # initialize some data used later on
+        self.common_step_counter = 0
+        self.extras = {}
+        self.noise_scale_vec = self._get_noise_scale_vec(self.cfg)
+        self.gravity_vec = to_torch(get_axis_params(-1., self.up_axis_idx), device=self.device).repeat((self.num_envs, 1))
+        self.forward_vec = to_torch([1., 0., 0.], device=self.device).repeat((self.num_envs, 1))
+        self.torques = torch.zeros(self.num_envs, self.num_actions, dtype=torch.float, device=self.device, requires_grad=False)
+        self.p_gains = torch.zeros(self.num_actions, dtype=torch.float, device=self.device, requires_grad=False)
+        self.d_gains = torch.zeros(self.num_actions, dtype=torch.float, device=self.device, requires_grad=False)
+        self.actions = torch.zeros(self.num_envs, self.num_actions, dtype=torch.float, device=self.device, requires_grad=False)
+        self.last_actions = torch.zeros(self.num_envs, self.num_actions, dtype=torch.float, device=self.device, requires_grad=False)
+        self.last_dof_vel = torch.zeros_like(self.dof_vel)
+        self.last_root_vel = torch.zeros_like(self.root_states[:, 7:13])
+        self.commands = torch.zeros(self.num_envs, self.cfg.commands.num_commands, dtype=torch.float, device=self.device, requires_grad=False) # x vel, y vel, yaw vel, heading
+        self.commands_scale = torch.tensor([self.obs_scales.lin_vel, self.obs_scales.lin_vel, self.obs_scales.ang_vel], device=self.device, requires_grad=False,)
+        self.commands_resampling_step = torch.zeros(self.num_envs, dtype=torch.float, device=self.device, requires_grad=False)
+        self.commands_xy_accumulation = torch.zeros(self.num_envs, 2, dtype=torch.float, device=self.device, requires_grad=False)
+        self.zero_command_proba = 0.0
+        self.feet_air_time = torch.zeros(self.num_envs, self.feet_indices.shape[0], dtype=torch.float, device=self.device, requires_grad=False)
+        self.last_contacts = torch.zeros(self.num_envs, len(self.feet_indices), dtype=torch.bool, device=self.device, requires_grad=False)
+        self.base_lin_vel = quat_rotate_inverse(self.base_quat, self.root_states[:, 7:10])
+        self.base_ang_vel = quat_rotate_inverse(self.base_quat, self.root_states[:, 10:13])
+        self.projected_gravity = quat_rotate_inverse(self.base_quat, self.gravity_vec)
+        self.max_move_distance = torch.zeros(self.num_envs, dtype=torch.float, device=self.device, requires_grad=False)
+        self.stop_heading = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device, requires_grad=False)
+        self.last_is_limit_vel = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device, requires_grad=False)
+        self.motor_strengths = torch.ones(self.num_envs, self.num_actions, dtype=torch.float, device=self.device, requires_grad=False)
+        self.limit_vel_prob = self.cfg.commands.limit_vel_prob
+        self.limit_vel_comb = torch.tensor(list(product(
+            self.cfg.commands.limit_vel["lin_vel_x"],
+            self.cfg.commands.limit_vel["lin_vel_y"],
+            self.cfg.commands.limit_vel["ang_vel_yaw"]
+        )), device=self.device, requires_grad=False)
+        self.last_robot_props_update_step = torch.zeros(self.num_envs, dtype=torch.long, device=self.device, requires_grad=False)
+        self.turn_over_timer = torch.zeros(self.num_envs, dtype=torch.float, device=self.device, requires_grad=False)
+        self.env_command_ranges = {
+            'lin_vel_x': torch.tensor(self.command_ranges['lin_vel_x'], device=self.device, requires_grad=False).repeat(self.num_envs, 1),
+            'lin_vel_y': torch.tensor(self.command_ranges['lin_vel_y'], device=self.device, requires_grad=False).repeat(self.num_envs, 1),
+            'ang_vel_yaw': torch.tensor(self.command_ranges['ang_vel_yaw'], device=self.device, requires_grad=False).repeat(self.num_envs, 1),
+            'heading': torch.tensor(self.command_ranges['heading'], device=self.device, requires_grad=False).repeat(self.num_envs, 1),
+        }
+        self._update_env_command_ranges()
+
+        # joint positions offsets and PD gains
+        self.default_dof_pos = torch.zeros(self.num_dof, dtype=torch.float, device=self.device, requires_grad=False)
+        for i in range(self.num_dofs):
+            name = self.dof_names[i]
+            angle = self.cfg.init_state.default_joint_angles[name]
+            self.default_dof_pos[i] = angle
+            found = False
+            for dof_name in self.cfg.control.stiffness.keys():
+                if dof_name in name:
+                    self.p_gains[i] = self.cfg.control.stiffness[dof_name]
+                    self.d_gains[i] = self.cfg.control.damping[dof_name]
+                    found = True
+            if not found:
+                self.p_gains[i] = 0.
+                self.d_gains[i] = 0.
+                if self.cfg.control.control_type in ["P", "V"]:
+                    print(f"PD gain of joint {name} were not defined, setting them to zero")
+        self.default_dof_pos = self.default_dof_pos.unsqueeze(0)
+
+    def _update_env_command_ranges(self):
+        """ Update environment-wise command ranges based on current command ranges and terrain type """
+        if not hasattr(self, 'terrain_ids'):
+            self.env_command_ranges = {
+                'lin_vel_x': torch.tensor(self.command_ranges['lin_vel_x'], device=self.device, requires_grad=False).repeat(self.num_envs, 1),
+                'lin_vel_y': torch.tensor(self.command_ranges['lin_vel_y'], device=self.device, requires_grad=False).repeat(self.num_envs, 1),
+                'ang_vel_yaw': torch.tensor(self.command_ranges['ang_vel_yaw'], device=self.device, requires_grad=False).repeat(self.num_envs, 1),
+                'heading': torch.tensor(self.command_ranges['heading'], device=self.device, requires_grad=False).repeat(self.num_envs, 1),
+            }
+            return
+        for terrain_id, terrain_command_ranges in enumerate(self.cfg.commands.terrain_max_command_ranges):
+            env_ids = (self.terrain_ids == terrain_id).nonzero(as_tuple=False).flatten()
+            if len(env_ids) == 0:
+                continue
+            self.env_command_ranges['lin_vel_x'][env_ids, 0] = max(
+                terrain_command_ranges['lin_vel_x'][0],
+                self.command_ranges['lin_vel_x'][0],
+            )
+            self.env_command_ranges['lin_vel_x'][env_ids, 1] = min(
+                terrain_command_ranges['lin_vel_x'][1],
+                self.command_ranges['lin_vel_x'][1]
+            )
+            self.env_command_ranges['lin_vel_y'][env_ids, 0] = max(
+                terrain_command_ranges['lin_vel_y'][0],
+                self.command_ranges['lin_vel_y'][0]
+            )
+            self.env_command_ranges['lin_vel_y'][env_ids, 1] = min(
+                terrain_command_ranges['lin_vel_y'][1],
+                self.command_ranges['lin_vel_y'][1]
+            )
+            self.env_command_ranges['ang_vel_yaw'][env_ids, 0] = max(
+                terrain_command_ranges['ang_vel_yaw'][0],
+                self.command_ranges['ang_vel_yaw'][0]
+            )
+            self.env_command_ranges['ang_vel_yaw'][env_ids, 1] = min(
+                terrain_command_ranges['ang_vel_yaw'][1],
+                self.command_ranges['ang_vel_yaw'][1]
+            )
+            if self.cfg.commands.heading_command:
+                self.env_command_ranges['heading'][env_ids, 0] = max(
+                    terrain_command_ranges['heading'][0],
+                    self.command_ranges['heading'][0]
+                )
+                self.env_command_ranges['heading'][env_ids, 1] = min(
+                    terrain_command_ranges['heading'][1],
+                    self.command_ranges['heading'][1]
+                )
+    
+    def _prepare_reward_function(self):
+        """ Prepares a list of reward functions, whcih will be called to compute the total reward.
+            Looks for self._reward_<REWARD_NAME>, where <REWARD_NAME> are names of all non zero reward scales in the cfg.
+        """
+        # remove zero scales + multiply non-zero ones by dt
+        def update_scales(scales):
+            for key in list(scales.keys()):
+                scale = scales[key]
+                if scale==0:
+                    scales.pop(key) 
+                else:
+                    scales[key] *= self.dt
+        update_scales(self.reward_scales)
+        if self.cfg.init_state.turn_over:
+            update_scales(self.reward_turn_over_scales)
+        # prepare list of functions
+        self.reward_functions = []
+        self.reward_names = []
+        names = set()
+        names.update(list(self.reward_scales.keys()))
+        if self.cfg.init_state.turn_over:
+            names.update(list(self.reward_turn_over_scales.keys()))
+        for name in names:
+            if name=="termination":
+                continue
+            self.reward_names.append(name)
+            name = '_reward_' + name
+            self.reward_functions.append(getattr(self, name))
+
+        # reward episode sums
+        self.episode_sums = {name: torch.zeros(self.num_envs, dtype=torch.float, device=self.device, requires_grad=False)
+                             for name in names}
+    
+    def _create_ground_plane(self):
+        """ Adds a ground plane to the simulation, sets friction and restitution based on the cfg.
+        """
+        plane_params = gymapi.PlaneParams()
+        plane_params.normal = gymapi.Vec3(0.0, 0.0, 1.0)
+        plane_params.static_friction = self.cfg.terrain.static_friction
+        plane_params.dynamic_friction = self.cfg.terrain.dynamic_friction
+        plane_params.restitution = self.cfg.terrain.restitution
+        self.gym.add_ground(self.sim, plane_params)
+
+    def _create_envs(self):
+        """ Creates environments:
+             1. loads the robot URDF/MJCF asset,
+             2. For each environment
+                2.1 creates the environment, 
+                2.2 calls DOF and Rigid shape properties callbacks,
+                2.3 create actor with these properties and add them to the env
+             3. Store indices of different bodies of the robot
+        """
