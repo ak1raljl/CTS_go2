@@ -29,3 +29,5 @@
 # Copyright (c) 2021 ETH Zurich, Nikita Rudin
 
 from .ppo import PPO
+from .cts import CTS
+from .moe_cts import MoECTS

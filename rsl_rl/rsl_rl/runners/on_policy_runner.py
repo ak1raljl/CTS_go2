@@ -32,6 +32,9 @@ import time
 import os
 from collections import deque
 import statistics
+import yaml
+import numpy as np
+from pathlib import Path
 
 from torch.utils.tensorboard import SummaryWriter
 import torch
@@ -39,7 +42,20 @@ import torch
 from rsl_rl.algorithms import PPO
 from rsl_rl.modules import ActorCritic, ActorCriticRecurrent
 from rsl_rl.env import VecEnv
+from legged_gym.utils.helpers import class_to_dict
+from legged_gym.utils.exporter import export_policy_as_jit
 
+def numpy_representer(dumper, data):
+    return dumper.represent_float(float(data))
+
+def numpy_int_representer(dumper, data):
+    return dumper.represent_int(int(data))
+
+# Add the numpy representer to yaml
+yaml.add_representer(np.float32, numpy_representer, Dumper=yaml.SafeDumper)
+yaml.add_representer(np.float64, numpy_representer, Dumper=yaml.SafeDumper)
+yaml.add_representer(np.int32, numpy_int_representer, Dumper=yaml.SafeDumper)
+yaml.add_representer(np.int64, numpy_int_representer, Dumper=yaml.SafeDumper)
 
 class OnPolicyRunner:
 
@@ -79,6 +95,10 @@ class OnPolicyRunner:
         self.current_learning_iteration = 0
 
         _, _ = self.env.reset()
+        if self.log_dir is not None and self.env.cfg.env.test is False:
+            Path(self.log_dir).mkdir(parents=True, exist_ok=True)
+            all_cfg = {"train_cfg": train_cfg, "env_cfg": class_to_dict(self.env.cfg)}
+            yaml.safe_dump(all_cfg, open(os.path.join(self.log_dir, 'config.yaml'), 'w'))
     
     def learn(self, num_learning_iterations, init_at_random_ep_len=False):
         # initialize writer
